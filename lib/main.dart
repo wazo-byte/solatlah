@@ -1,6 +1,9 @@
 // ======================== SECTION 1: IMPORT PACKAGES ========================
 import 'package:flutter/material.dart';
 import 'package:waktu_solat_lib/waktu_solat_lib.dart' as waktu_solat;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:timezone/timezone.dart' as tz;
 
 // ======================== SECTION 2: APP STARTING POINT ========================
 void main() {
@@ -84,11 +87,19 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
   bool _isLoadingTimes = false;
   String _errorMessage = '';
 
+  final FlutterLocalNotificationsPlugin _notificationsPlugin =
+      FlutterLocalNotificationsPlugin();
+  Map<String, bool> _prayerCompletion = {}; // Tracks prayer status
+  double _dailyProgress = 0.0; // 0-100% progress
+
   // This runs ONCE when the screen is created
   @override
   void initState() {
     super.initState();
     _loadAllZones();
+    _initializeNotifications();
+    _loadPrayerStatus();
+    _checkAndResetDailyProgress();
   }
 
   // FUNCTION 1: Load all available JAKIM zones
@@ -143,6 +154,7 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
         print(
           'Successfully loaded prayer times for ${_selectedZone!.jakimCode}',
         );
+        _schedulePrayerReminders();
       } else {
         print('API returned null for today\'s prayer times');
         setState(() {
@@ -398,6 +410,23 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
                     ),
                   ),
 
+                  // Daily progress indicator
+                  LinearProgressIndicator(
+                    value: _dailyProgress / 100,
+                    backgroundColor: Theme.of(
+                      context,
+                    ).colorScheme.surfaceVariant,
+                    color: Theme.of(context).colorScheme.primary,
+                    minHeight: 8,
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4.0, bottom: 12.0),
+                    child: Text(
+                      '${_dailyProgress.toStringAsFixed(0)}% completed',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+
                   // ===== PRAYER TIMES DISPLAY =====
                   Expanded(
                     child: _selectedZone == null
@@ -506,32 +535,234 @@ class _PrayerTimesScreenState extends State<PrayerTimesScreen> {
   // HELPER: Widget for each prayer time row
   Widget _prayerTimeTile(String name, int? time, IconData icon) {
     final isNext = _getNextPrayer().contains(name);
+    final isCompleted = _prayerCompletion[name] ?? false;
 
-    return Card(
-      margin: const EdgeInsets.symmetric(vertical: 6.0),
-      color: isNext ? Colors.blue.shade50 : null,
-      elevation: isNext ? 2 : 1,
-      child: ListTile(
-        leading: CircleAvatar(
-          backgroundColor: isNext ? Colors.blue : Colors.blueGrey.shade100,
-          child: Icon(icon, color: isNext ? Colors.white : Colors.blueGrey),
-        ),
-        title: Text(
-          name,
-          style: TextStyle(
-            fontWeight: FontWeight.w600,
-            color: isNext ? Colors.blue.shade800 : Colors.grey.shade800,
+    return Dismissible(
+      key: Key(name),
+      direction: DismissDirection.horizontal,
+      background: _buildSwipeBackground(true), // Right swipe = prayed
+      secondaryBackground: _buildSwipeBackground(false), // Left swipe = missed
+      onDismissed: (direction) => _handleSwipe(name, direction),
+      child: Card(
+        margin: const EdgeInsets.symmetric(vertical: 6.0),
+        color: isCompleted
+            ? Theme.of(context).colorScheme.surfaceVariant
+            : (isNext
+                  ? Theme.of(context).colorScheme.primary.withOpacity(0.1)
+                  : null),
+        child: ListTile(
+          leading: CircleAvatar(
+            backgroundColor: isCompleted
+                ? Theme.of(context).colorScheme.primary
+                : Theme.of(context).colorScheme.surfaceVariant,
+            child: Icon(
+              isCompleted ? Icons.check : icon,
+              color: isCompleted
+                  ? Theme.of(context).colorScheme.onPrimary
+                  : Theme.of(context).colorScheme.onSurface,
+            ),
           ),
-        ),
-        trailing: Text(
-          _formatTime(time),
-          style: TextStyle(
-            fontSize: 20,
-            fontWeight: FontWeight.bold,
-            color: isNext ? Colors.blue.shade800 : Colors.grey.shade900,
+          title: Text(
+            name,
+            style: TextStyle(
+              fontWeight: FontWeight.w600,
+              color: isCompleted
+                  ? Theme.of(context).colorScheme.primary
+                  : Theme.of(context).colorScheme.onSurface,
+            ),
+          ),
+          trailing: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(
+                _formatTime(time),
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
+              ),
+              if (isCompleted)
+                const Icon(Icons.check_circle, color: Colors.green, size: 16),
+            ],
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildSwipeBackground(bool isPrayed) {
+    return Container(
+      color: isPrayed ? Colors.green : Colors.red,
+      alignment: isPrayed ? Alignment.centerLeft : Alignment.centerRight,
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      child: Icon(
+        isPrayed ? Icons.check : Icons.close,
+        color: Colors.white,
+        size: 30,
+      ),
+    );
+  }
+
+  void _handleSwipe(String prayerName, DismissDirection direction) {
+    bool prayed = direction == DismissDirection.startToEnd; // Right swipe
+
+    setState(() {
+      _prayerCompletion[prayerName] = prayed;
+      _updateDailyProgress();
+    });
+
+    _savePrayerStatus(); // Save to shared preferences
+    _showSwipeFeedback(prayerName, prayed);
+  }
+
+  void _updateDailyProgress() {
+    int completedCount = _prayerCompletion.values
+        .where((v) => v == true)
+        .length;
+    _dailyProgress = (completedCount / 5) * 100; // 20% per prayer
+  }
+
+  void _showSwipeFeedback(String prayerName, bool isPrayed) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          isPrayed
+              ? '$prayerName marked as completed ✓'
+              : '$prayerName marked as missed ✗',
+        ),
+        duration: const Duration(seconds: 2),
+        backgroundColor: isPrayed ? Colors.green : Colors.red,
+      ),
+    );
+  }
+
+  Future<void> _loadPrayerStatus() async {
+    final prefs = await SharedPreferences.getInstance();
+    final today = DateTime.now().toLocal().toString().split(' ')[0];
+    final savedDate = prefs.getString('last_saved_date');
+
+    // Reset if it's a new day
+    if (savedDate != today) {
+      _prayerCompletion.clear();
+      _dailyProgress = 0.0;
+      await prefs.setString('last_saved_date', today);
+    } else {
+      // Load saved status
+      final prayers = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
+      for (var prayer in prayers) {
+        _prayerCompletion[prayer] = prefs.getBool('prayer_$prayer') ?? false;
+      }
+      _updateDailyProgress();
+    }
+  }
+
+  Future<void> _savePrayerStatus() async {
+    final prefs = await SharedPreferences.getInstance();
+    final today = DateTime.now().toLocal().toString().split(' ')[0];
+
+    await prefs.setString('last_saved_date', today);
+    for (var entry in _prayerCompletion.entries) {
+      await prefs.setBool('prayer_${entry.key}', entry.value);
+    }
+  }
+
+  void _checkAndResetDailyProgress() {
+    final now = DateTime.now();
+    final midnight = DateTime(now.year, now.month, now.day + 1);
+    final timeUntilMidnight = midnight.difference(now);
+
+    // Schedule reset at midnight
+    Future.delayed(timeUntilMidnight, () {
+      if (mounted) {
+        setState(() {
+          _prayerCompletion.clear();
+          _dailyProgress = 0.0;
+        });
+        _savePrayerStatus();
+        _checkAndResetDailyProgress(); // Schedule again for next day
+      }
+    });
+  }
+
+  Future<void> _initializeNotifications() async {
+    const AndroidInitializationSettings androidSettings =
+        AndroidInitializationSettings('@mipmap/ic_launcher');
+
+    const InitializationSettings initializationSettings =
+        InitializationSettings(android: androidSettings);
+
+    await _notificationsPlugin.initialize(initializationSettings);
+  }
+
+  Future<void> _schedulePrayerReminders() async {
+    if (_todaysPrayer == null) return;
+
+    final prayers = [
+      {'name': 'Fajr', 'time': _todaysPrayer!.fajr},
+      {'name': 'Dhuhr', 'time': _todaysPrayer!.dhuhr},
+      {'name': 'Asr', 'time': _todaysPrayer!.asr},
+      {'name': 'Maghrib', 'time': _todaysPrayer!.maghrib},
+      {'name': 'Isha', 'time': _todaysPrayer!.isha},
+    ];
+
+    for (var prayer in prayers) {
+      final prayerTime = prayer['time'] as int?;
+      if (prayerTime != null) {
+        await _scheduleNotification(prayer['name'] as String, prayerTime);
+      }
+    }
+  }
+
+  Future<void> _scheduleNotification(
+    String prayerName,
+    int unixTimestamp,
+  ) async {
+    final scheduledTime = tz.TZDateTime.from(
+      DateTime.fromMillisecondsSinceEpoch(unixTimestamp * 1000),
+      tz.local,
+    );
+
+    // Schedule reminder 30 minutes before
+    final reminderTime = scheduledTime.subtract(const Duration(minutes: 30));
+
+    const AndroidNotificationDetails androidDetails =
+        AndroidNotificationDetails(
+          'prayer_channel',
+          'Prayer Reminders',
+          importance: Importance.high,
+          priority: Priority.high,
+          sound: RawResourceAndroidNotificationSound(
+            'adhan',
+          ), // Add adhan.mp3 to assets
+        );
+
+    const NotificationDetails notificationDetails = NotificationDetails(
+      android: androidDetails,
+    );
+
+    // Schedule the reminder
+    await _notificationsPlugin.zonedSchedule(
+      prayerName.hashCode, // Unique ID
+      'Prayer Reminder',
+      'Time for $prayerName in 30 minutes',
+      reminderTime,
+      notificationDetails,
+      uiLocalNotificationDateInterpretation:
+          UILocalNotificationDateInterpretation.absoluteTime,
+      androidScheduleMode: AndroidScheduleMode.alarmClock,
+    );
+
+    // Schedule the actual prayer time notification
+    await _notificationsPlugin.zonedSchedule(
+      prayerName.hashCode + 1, // Different ID
+      'Time for $prayerName',
+      'It\'s time to pray $prayerName',
+      scheduledTime,
+      notificationDetails,
+      uiLocalNotificationDateInterpretation:
+          UILocalNotificationDateInterpretation.absoluteTime,
+      androidScheduleMode: AndroidScheduleMode.alarmClock,
     );
   }
 }
